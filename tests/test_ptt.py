@@ -217,6 +217,25 @@ async def main():
           'Radio Controlled' in r and r.endswith('False') and not radio.mic_ptt, r)
     await c.cmd('!rts True')
 
+    print("8b. damaged bytes must not swallow the radio's next report")
+    for what, junk in (("length byte too long", 'AAFDFF1D031C'), ("length a bit long", 'AAFD201D031C'),
+                       ("bad checksum", 'AAFD021D0300'), ("length too short", 'AAFD001D031C')):
+        for split in (False, True):
+            n, radio.tx_icon[app.RADIO_VFO.LEFT] = proto.rx_damaged, True
+            data = bytes.fromhex(junk) + TX_ICON[False]
+            for part in ([data[:9], data[9:]] if split else [data]):
+                fake.send(part)
+                await asyncio.sleep(0.05)
+            check(f"{what}{', in two reads' if split else ''}: TX-off still heard",
+                  await until(lambda: radio.tx_icon[app.RADIO_VFO.LEFT] is False, 1))
+            check("  and counted", proto.rx_damaged > n)
+    n, got = proto.rx_damaged, TX_ICON[True] + TX_ICON[False]
+    for i in range(len(got)):
+        fake.send(got[i:i + 1])
+        await asyncio.sleep(0.005)
+    check("clean data one byte at a time is not damage",
+          await until(lambda: radio.tx_icon[app.RADIO_VFO.LEFT] is False, 1) and proto.rx_damaged == n)
+
     print("9. a radio that never reports TX still works, marked unknown")
     radio.tx_reports, fake.silent = False, True
     radio.tx_icon = dict.fromkeys(radio.tx_icon)

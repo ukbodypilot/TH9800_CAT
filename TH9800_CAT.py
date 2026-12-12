@@ -204,7 +204,7 @@ class TCP:
                     rts = protocol.transport.serial.rts if up else "unknown"
                     return (f"requested={protocol.radio.mic_ptt} "
                             f"radio={ptt_word(protocol.radio.radio_view())} "
-                            f"serial={up} rts={rts}")
+                            f"serial={up} rts={rts} damaged={protocol.rx_damaged}")
                 case "dtr":
                     if data == None or data == "":
                         protocol.toggle_dtr()
@@ -884,6 +884,7 @@ class SerialProtocol(asyncio.Protocol):
         self._read_task = None
         self._write_task = None
 
+        self.rx_damaged = 0     # times the serial stream had to be resynchronised
         self._connect_lock = asyncio.Lock()
         self._recover_task = None
 
@@ -1078,37 +1079,50 @@ class SerialProtocol(asyncio.Protocol):
 
     def data_received(self, data):
         self.buffer.extend(data)
-
         while True:
-            start_index = self.buffer.find(b'\xAA\xFD')
-            if start_index == -1: # No valid start byte found, discard junk before it
-                if len(self.buffer) > 2:
-                    del self.buffer[:-2]  # Keep last 2 bytes in case start sequence is split
-                break
-
-            # Wait for at least 4 bytes (start + length + checksum)
-            if len(self.buffer) < start_index + 4:
-                break
-
-            length = self.buffer[start_index + 2]
-            full_packet_size = 2 + 1 + length + 1  # Start + Len + Payload + Checksum
-
-            if len(self.buffer) < start_index + full_packet_size:
-                break # Full packet not yet received
-
-            # Extract the full packet
-            packet = self.buffer[start_index:start_index + full_packet_size]
-            del self.buffer[:start_index + full_packet_size]
-
-            # Verify checksum
-            expected_cs = packet[-1]
-            calculated_cs = self.xor_checksum(packet[2:-1])
-
-            if calculated_cs == expected_cs:
-                self.receive_queue.put_nowait(packet)
+            start = self.buffer.find(b'\xAA\xFD')
+            if start == -1:
+                # Keep the last byte in case the start sequence is split
+                del self.buffer[:-1]
+                return
+            del self.buffer[:start]
+            size = self._packet_size(0)
+            if size and self._checksum_ok(0, size):
+                self.receive_queue.put_nowait(self.buffer[:size])
+                del self.buffer[:size]
+                continue
+            # Either the rest has not arrived yet, or a byte was corrupted. A
+            # corrupted length byte must not swallow the good packets behind it
+            # (the radio's "TX off" among them), so look for a whole one there.
+            nxt = self.buffer.find(b'\xAA\xFD', 2)
+            while nxt != -1:
+                n = self._packet_size(nxt)
+                if n and self._checksum_ok(nxt, n):
+                    break
+                nxt = self.buffer.find(b'\xAA\xFD', nxt + 2)
+            if nxt != -1:
+                self._note_damage()
+                del self.buffer[:nxt]
+            elif size:
+                self._note_damage()
+                del self.buffer[:2]
             else:
-                printd(f"Checksum mismatch: expected {expected_cs:02X}, calculated {calculated_cs:02X}")
-                # Optionally: log, raise alert, or resync buffer here
+                return      # wait for more
+
+    def _note_damage(self):
+        self.rx_damaged += 1
+        if self.rx_damaged <= 3 or self.rx_damaged % 50 == 0:
+            print(f"Serial: damaged data from the radio, resynchronised (#{self.rx_damaged})")
+
+    def _packet_size(self, at):
+        """Total size of the packet starting at *at*, or 0 if not all here yet."""
+        if len(self.buffer) < at + 4:
+            return 0
+        size = self.buffer[at + 2] + 4      # start(2) + length + payload + checksum
+        return size if len(self.buffer) >= at + size else 0
+
+    def _checksum_ok(self, at, size):
+        return self.xor_checksum(self.buffer[at + 2:at + size - 1]) == self.buffer[at + size - 1]
 
     def connection_lost(self, exc):
         if exc:
