@@ -6,7 +6,7 @@ try:
 except ImportError:
     dpg = None  # Headless mode — no GUI
 import serial.tools.list_ports,serial_asyncio,asyncio,threading
-import logging,datetime,argparse,platform,ctypes,re,os,sys
+import logging,datetime,argparse,platform,ctypes,re,os,sys,time
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -109,6 +109,24 @@ class TCP:
         self.tcpserver_loggedin = False
         self.tcpserver_login_count = 0
         self.tcpserver_passw = ""
+        # Every logged-in connection gets the radio's packets. There used to be
+        # one slot (the newest connection), so a second client silently cut the
+        # first one off from all radio state, the TX icon included.
+        self.clients = set()
+
+    def broadcast(self, data):
+        for w in list(self.clients):
+            try:
+                if w.is_closing() or w.transport.get_write_buffer_size() > 262144:
+                    raise ConnectionError("client gone or not reading")
+                w.write(data)
+            except Exception as e:
+                print(f"Dropping TCP client: {e}")
+                self.clients.discard(w)
+                try:
+                    w.close()
+                except Exception:
+                    pass
 
     async def handle_tcpserver_stream(self, reader, writer):
         global protocol
@@ -130,6 +148,7 @@ class TCP:
                     if data == self.tcpserver_passw:
                         conn_loggedin = True
                         conn_login_count = 0
+                        self.clients.add(writer)
                         return "Login Successful"
                     else:
                         conn_login_count += 1
@@ -137,7 +156,9 @@ class TCP:
                 case "data":
                     if not (protocol.transport and not protocol.transport.is_closing()):
                         return "serial not connected"
-                    protocol.send_packet(data=bytearray.fromhex(data))
+                    pkt = bytearray.fromhex(data)
+                    protocol.radio.adopt_raw_ptt(pkt, owner=writer)
+                    protocol.send_packet(data=pkt)
                     return "data sent"
                 case "vol":
                     if not (protocol.transport and not protocol.transport.is_closing()):
@@ -162,22 +183,28 @@ class TCP:
                         protocol.set_rts(data.strip().lower() in ('true', '1', 'on'))
                     return str(protocol.transport.serial.rts)
                 case "ptt":
+                    # !ptt on|off -- key/unkey and wait for the radio's own TX icon.
+                    # Bare !ptt toggles (legacy).
+                    # Reply: "radio=True|False|unknown <state>". The LAST token is
+                    # the outcome, which is all that older clients read.
+                    action = (data or '').strip().lower()
+                    if action in ('on', 'off'):
+                        desired = action == 'on'
+                    elif action == '':
+                        desired = not protocol.radio.mic_ptt
+                    else:
+                        return "usage: !ptt [on|off]"
                     if not (protocol.transport and not protocol.transport.is_closing()):
                         return "serial not connected"
-                    # !ptt [on|off] — explicit key/unkey; bare !ptt toggles (legacy)
-                    radio = protocol.radio
-                    action = (data or '').strip().lower()
-                    if action == 'on':
-                        desired = True
-                    elif action == 'off':
-                        desired = False
-                    else:
-                        desired = not radio.mic_ptt
-                    if desired != radio.mic_ptt:
-                        radio.mic_ptt = desired
-                        radio.vfo_memory[radio.vfo_memory['vfo_active']]['ptt'] = 1 if desired else 0
-                        radio.exe_cmd(cmd=RADIO_TX_CMD.MIC_PTT)
-                    return str(radio.mic_ptt)
+                    return await protocol.set_ptt(desired, owner=writer)
+                case "pttstate":
+                    # Read-only. Not "!ptt status": servers before this one take
+                    # any unknown !ptt argument as a TOGGLE.
+                    up = bool(protocol.transport and not protocol.transport.is_closing())
+                    rts = protocol.transport.serial.rts if up else "unknown"
+                    return (f"requested={protocol.radio.mic_ptt} "
+                            f"radio={ptt_word(protocol.radio.radio_view())} "
+                            f"serial={up} rts={rts}")
                 case "dtr":
                     if data == None or data == "":
                         protocol.toggle_dtr()
@@ -189,6 +216,7 @@ class TCP:
                     action = (data or '').strip().lower()
                     if action == 'disconnect':
                         if protocol.transport and not protocol.transport.is_closing():
+                            await protocol.release_before_close()
                             if protocol._read_task and not protocol._read_task.done():
                                 protocol._read_task.cancel()
                             if protocol._write_task and not protocol._write_task.done():
@@ -223,62 +251,8 @@ class TCP:
                     elif action == 'connect':
                         if protocol.transport and not protocol.transport.is_closing():
                             return "serial already connected"
-                        # Reconnect using saved config.txt
                         try:
-                            import serial_asyncio
-                            import serial.tools.list_ports
-                            cfg = load_config()
-                            device_name = cfg.get('device', '')
-                            baudrate = int(cfg.get('baud_rate', 19200))
-                            # Find COM port matching device name
-                            comport = None
-                            for p in serial.tools.list_ports.comports():
-                                port_str = f"{p.device}: {p.description}"
-                                if device_name and device_name in p.description:
-                                    comport = p.device
-                                    break
-                            if not comport:
-                                # Fallback: try first available port
-                                ports = serial.tools.list_ports.comports()
-                                if ports:
-                                    comport = ports[0].device
-                            if not comport:
-                                return "serial no port found"
-                            protocol.reset_ready()
-                            loop = asyncio.get_event_loop()
-                            transport, _ = await serial_asyncio.create_serial_connection(
-                                loop, lambda: protocol, comport, baudrate=baudrate
-                            )
-                            await protocol.ready.wait()
-                            # DTR toggle wakes the radio's serial output
-                            # (without this, data_received never fires on first connect)
-                            protocol.transport.serial.dtr = False
-                            await asyncio.sleep(0.1)
-                            protocol.transport.serial.dtr = True
-                            saved_rts = SerialProtocol._load_rts_state()
-                            protocol.transport.serial.rts = saved_rts
-                            protocol.set_rts(saved_rts)
-                            await asyncio.sleep(0.5)
-                            # Start read/write loops (critical — without these, no data flows)
-                            protocol._read_task = asyncio.create_task(read_loop(protocol))
-                            protocol._write_task = asyncio.create_task(write_loop(protocol))
-                            # STARTUP handshake tells radio to begin sending display data.
-                            # STARTUP_2 response handler internally sends L/R_VOLUME_SQUELCH
-                            # — that's the normal handshake, not a storm.
-                            protocol.radio.connect_process = True
-                            protocol.radio.exe_cmd(cmd=RADIO_TX_CMD.STARTUP)
-                            await asyncio.sleep(3)
-                            print(f"Serial connected via TCP ({comport} @ {baudrate})")
-                            if protocol.radio.dpg_enabled:
-                                dpg.configure_item("connect_button", label="Disconnect")
-                                dpg.configure_item("rts_button", show=True)
-                                dpg.configure_item("dtr_button", show=True)
-                                dpg.configure_item("rts_text", show=True)
-                                dpg.configure_item("rts_label", show=True)
-                                dpg.configure_item("fp_rts_button", show=True)
-                                dpg.configure_item("fp_rts_text", show=True)
-                                dpg.configure_item("fp_rts_label", show=True)
-                            return "serial connected"
+                            return await connect_serial_saved(protocol)
                         except Exception as e:
                             print(f"Serial connect via TCP failed: {e}")
                             return f"serial error: {e}"
@@ -312,6 +286,7 @@ class TCP:
                     if data.find(b'\xAA\xFD') != -1:
                         printd(f"Data RCVD(hex): {data.hex().upper()}")
                         if conn_loggedin == True:
+                            protocol.radio.adopt_raw_ptt(data, owner=writer)
                             protocol.send_packet(data=data)
                         else:
                             writer.write("Unauthorized\n".encode())
@@ -336,7 +311,13 @@ class TCP:
                         printd(f"CMD RCVD2:{{{cmd}}}")
                         response = f"CMD{{{cmd}}} "
 
-                    response2 = await process_tcp_cmd(cmd=cmd, data=data, writer=writer)
+                    try:
+                        response2 = await process_tcp_cmd(cmd=cmd, data=data, writer=writer)
+                    except Exception as e:
+                        # A malformed command must not cost the client its
+                        # connection (which would also unkey the radio).
+                        print(f"Command {cmd!r} failed: {e!r}")
+                        response2 = f"error: {e}"
                     printd(f"Response2:{response2}")
                     
                     if response2 == "return":
@@ -371,6 +352,12 @@ class TCP:
             self.tcpserver_ready = False
         finally:
             print(f"Connection closed: {addr}")
+            self.clients.discard(writer)
+            if protocol.radio.mic_ptt and protocol.radio.ptt_owner is writer:
+                # Whoever keyed the radio is gone (crash, restart, reconnect),
+                # so nobody is left to unkey it.
+                print("PTT owner disconnected while keyed -- releasing")
+                asyncio.get_running_loop().create_task(protocol.set_ptt(False))
             try:
 
                 writer.close()
@@ -514,6 +501,31 @@ class TCP:
 
 TCP = TCP()
 
+def ptt_word(v):
+    return "unknown" if v is None else str(bool(v))
+
+def is_head_packet(data):
+    """A 12-byte head->radio packet (AA FD 0C 84 ...). Its payload[1] is the PTT line."""
+    return len(data) == 16 and bytes(data[:4]) == b'\xAA\xFD\x0C\x84'
+
+def stamp_ptt(data, keyed):
+    """Return the packet with its PTT byte set to the current PTT request.
+
+    The remote head repeats its whole state in every packet, PTT included. A
+    volume change or button release built without the PTT byte therefore UNKEYS
+    the radio, and one replayed late re-keys it. Stamping at the moment of
+    writing means no packet can ever disagree with mic_ptt.
+    """
+    if not is_head_packet(data):
+        return data
+    out = bytearray(data)
+    out[4] = 0x00 if keyed else 0xFF
+    cs = 0
+    for b in out[2:-1]:
+        cs ^= b
+    out[-1] = cs
+    return out
+
 class SerialRadio:
     def __init__(self, dpg: dpg = None, protocol = None):
         self.packet = SerialPacket()
@@ -565,13 +577,67 @@ class SerialRadio:
         self.vfo_active_processing = RADIO_VFO.LEFT
         self.vfo_text = ""
         self.vfo_channel = ""
-        self.mic_ptt = False
+        self.mic_ptt = False          # what we ASKED for; change via request_ptt()
         self.mic_ptt_disabled = False
+        self.ptt_owner = None         # TCP connection that keyed, if any
+        self.ptt_raw = False          # keyed by a raw packet, not !ptt
+        self.release_owed = False     # keyed, and not yet known to be released
+        # What the RADIO says: its TX icon per VFO (None = not heard yet).
+        self.tx_icon = {RADIO_VFO.LEFT: None, RADIO_VFO.RIGHT: None}
+        self.tx_reports = False       # has this radio ever shown us a TX icon?
 
         for vfo in (RADIO_VFO.LEFT,RADIO_VFO.RIGHT):
             for icon in RADIO_RX_ICON:
                 self.vfo_memory[vfo]['icons'].update({f"{icon.name}": False})
             self.vfo_memory[vfo]['icons']['SIGNAL'] = 0
+
+    def request_ptt(self, state: bool, owner=None, raw=False):
+        """Record the wanted PTT state."""
+        self.mic_ptt = state
+        if state:
+            self.set_release_owed(True)
+        self.ptt_owner = owner if state else None
+        self.ptt_raw = raw and state
+        for vfo in (RADIO_VFO.LEFT, RADIO_VFO.RIGHT):
+            self.vfo_memory[vfo]['ptt'] = 0
+        if state:
+            self.vfo_memory[self.vfo_memory['vfo_active']]['ptt'] = 1
+
+    def set_release_owed(self, owed):
+        """Saved to disk, so a server killed mid-transmission releases the radio
+        when it returns."""
+        if owed != self.release_owed:
+            self.release_owed = owed
+            SerialProtocol._save_flag(SerialProtocol.PTT_STATE_FILE, owed)
+
+    def adopt_raw_ptt(self, pkt, owner=None):
+        """Follow PTT keyed by a raw packet (a remote copy of this GUI does that).
+        A raw packet without PTT only releases what a raw packet keyed: the
+        gateway sends button packets raw and keys with !ptt."""
+        if not is_head_packet(pkt):
+            return
+        if pkt[4] == 0x00:
+            if not self.mic_ptt:
+                self.request_ptt(True, owner=owner, raw=True)
+        elif self.ptt_raw:
+            self.request_ptt(False)
+            self.set_release_owed(False)
+
+    def note_tx_icon(self, vfo, on):
+        self.tx_icon[vfo] = on
+        if on:
+            self.tx_reports = True
+
+    def radio_view(self):
+        """Is the radio transmitting, by its own report? None = can't tell."""
+        if True in self.tx_icon.values():
+            return True
+        return False if self.tx_reports else None
+
+    def send_ptt(self):
+        """Send the current PTT request (write_loop stamps the PTT byte)."""
+        self.protocol.send_packet(self.packet.create_tx_packet(
+            payload=self.get_cmd_pkt(cmd=RADIO_TX_CMD.DEFAULT)))
 
     def get_vfo(self, vfo: str):
         match vfo.upper():
@@ -593,7 +659,10 @@ class SerialRadio:
 
     def get_cmd_pkt(self, cmd: RADIO_TX_CMD, payload: bytes = None):
         cmd_name = cmd.name
-        cmd_data = cmd.data
+        # Copy: exe_cmd edits the result, and editing the enum's own bytes left
+        # a keypad digit pressed during TX with PTT on for good, so pressing it
+        # later briefly keyed the radio.
+        cmd_data = bytearray(cmd.data)
         if cmd_name.find("SQUELCH") != -1 or cmd_name.find("VOLUME") != -1:
             if payload == None: #VOL/SQ payload default value is 25% (0xEB00)
                 return cmd_data
@@ -815,15 +884,111 @@ class SerialProtocol(asyncio.Protocol):
         self._read_task = None
         self._write_task = None
 
-    RTS_STATE_FILE = '/tmp/th9800_rts_state'
+        self._connect_lock = asyncio.Lock()
+        self._recover_task = None
 
-    def _save_rts_state(self, state):
-        """Persist RTS state so it survives restarts."""
+    RTS_STATE_FILE = '/tmp/th9800_rts_state'
+    PTT_STATE_FILE = '/tmp/th9800_ptt_state'
+
+    @staticmethod
+    def _save_flag(path, state):
         try:
-            with open(self.RTS_STATE_FILE, 'w') as f:
+            with open(path, 'w') as f:
                 f.write('1' if state else '0')
         except Exception:
             pass
+
+    @staticmethod
+    def was_keyed():
+        """Did the last run of this program stop while the radio was keyed?"""
+        try:
+            with open(SerialProtocol.PTT_STATE_FILE) as f:
+                return f.read().strip() == '1'
+        except Exception:
+            return False
+
+    def _save_rts_state(self, state):
+        """Persist RTS state so it survives restarts."""
+        self._save_flag(self.RTS_STATE_FILE, state)
+
+    def is_open(self):
+        return bool(self.transport and not self.transport.is_closing())
+
+    async def set_ptt(self, state: bool, owner=None):
+        """Key or release the radio, resending until its TX icon agrees.
+
+        Returns "radio=<True|False|unknown> <outcome>". Bounded to ~1.3 s so it
+        fits inside a client's 2 s reply timeout.
+        """
+        radio = self.radio
+        was_keyed = radio.mic_ptt or radio.release_owed
+        if self.is_open() and not self.transport.serial.rts:
+            # Radio Controlled: the relay has our TX line disconnected.
+            if state:
+                return (f"relay is in Radio Controlled, PTT cannot reach the radio "
+                        f"radio={ptt_word(radio.radio_view())} False")
+            if was_keyed:
+                print("PTT release: taking the serial line back (USB Controlled)")
+                self.set_rts(True)
+        radio.request_ptt(state, owner)
+        if state:
+            tries, wait = 2, 0.4
+        elif radio.radio_view() is True:
+            tries, wait = 3, 0.4
+        else:
+            tries, wait = (2 if was_keyed else 1), 0.15
+        for _ in range(tries):
+            if radio.mic_ptt != state:
+                break       # superseded by another request
+            radio.send_ptt()
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                await asyncio.sleep(0.01)
+                if radio.radio_view() is state and (state or tries == 3):
+                    break
+            else:
+                continue
+            break
+        if radio.mic_ptt != state:
+            return f"superseded radio={ptt_word(radio.radio_view())} {radio.mic_ptt}"
+        view = radio.radio_view()
+        if view is not None and view != state:
+            print(f"PTT {'on' if state else 'off'}: radio still reports TX={view}")
+        if not state:
+            radio.set_release_owed(view is True)
+            if view is True:
+                self.start_release_recovery()
+        return f"radio={ptt_word(view)} {state if view is None else view}"
+
+    async def release_before_close(self):
+        """Unkey before the port goes away; afterwards nothing can."""
+        if self.radio.release_owed and self.is_open():
+            print("Closing while keyed -- releasing PTT first")
+            await self.set_ptt(False)
+
+    def start_release_recovery(self):
+        """Keep working on an unkey that has not got through."""
+        if self._recover_task is None or self._recover_task.done():
+            self._recover_task = asyncio.ensure_future(self._recover_release())
+
+    async def _recover_release(self):
+        radio, n = self.radio, 0
+        while radio.release_owed:
+            await asyncio.sleep(1 if n < 10 else 10)
+            r = None
+            if not self.is_open():
+                # Only the port we know: the fallback could be another gadget.
+                try:
+                    r = await connect_serial_saved(self, any_port=False)
+                except Exception as e:
+                    r = f"serial error: {e}"
+            elif radio.mic_ptt:
+                return      # keyed again on purpose, over a working link
+            elif radio.release_owed:
+                r = await self.set_ptt(False)
+            if r and radio.release_owed and n % 10 == 0:
+                print(f"Radio may still be keyed, retrying the release: {r}")
+            n += 1
 
     @staticmethod
     def _load_rts_state():
@@ -835,6 +1000,11 @@ class SerialProtocol(asyncio.Protocol):
             return True  # default: USB Controlled
 
     def set_rts(self, state: bool):
+        if not state and self.radio.mic_ptt:
+            # This disconnects our line to the radio, so the unkey could never
+            # reach it.
+            print("RTS change refused: transmitting")
+            return
         if TCP.tcpclient_ready == True:
             protocol.transmit_queue.put_nowait(f"!rts {state}".encode())
         else:
@@ -860,22 +1030,7 @@ class SerialProtocol(asyncio.Protocol):
             protocol.transmit_queue.put_nowait(f"!rts".encode())
             return
         else:
-            state = not self.transport.serial.rts  #Toggle state
-            self.transport.serial.rts = state
-            self._save_rts_state(state)
-        if self.radio.dpg_enabled == False:
-            return
-        match state:
-            case True:
-                dpg.set_value("rts_text", "USB Controlled")
-                self.radio.set_dpg_theme(tag="rts_text",color="green")
-                dpg.set_value("fp_rts_text", "USB Controlled")
-                self.radio.set_dpg_theme(tag="fp_rts_text",color="green")
-            case False:
-                dpg.set_value("rts_text", "Radio Controlled")
-                self.radio.set_dpg_theme(tag="rts_text",color="red")
-                dpg.set_value("fp_rts_text", "Radio Controlled")
-                self.radio.set_dpg_theme(tag="fp_rts_text",color="red")
+            self.set_rts(not self.transport.serial.rts)
 
     def set_dtr(self, state: bool):
         if TCP.tcpclient_ready == True:
@@ -965,6 +1120,10 @@ class SerialProtocol(asyncio.Protocol):
         except:
             pass
         self.ready.clear()
+        self.radio.tx_icon = {RADIO_VFO.LEFT: None, RADIO_VFO.RIGHT: None}
+        if self.radio.release_owed:
+            print("Serial link lost while KEYED")
+            self.start_release_recovery()
         # Cancel read/write loop tasks if they exist
         if hasattr(self, '_read_task') and self._read_task and not self._read_task.done():
             self._read_task.cancel()
@@ -1154,6 +1313,10 @@ class SerialPacket:
                         self.radio.set_icon(vfo=RADIO_VFO.RIGHT, icon=RADIO_RX_ICON.MAIN, value=True)
                         self.radio.set_icon(vfo=RADIO_VFO.LEFT, icon=RADIO_RX_ICON.MAIN, value=False)
             case RADIO_RX_CMD.ICON_TX.value:
+                if packet_data[0] in (0x00, 0x01, 0x80, 0x81):
+                    self.radio.note_tx_icon(
+                        RADIO_VFO.RIGHT if packet_data[0] & 0x80 else RADIO_VFO.LEFT,
+                        bool(packet_data[0] & 0x01))
                 match packet_data[0]:
                     case 0x00:
                         self.radio.set_icon(vfo=RADIO_VFO.LEFT, icon=RADIO_RX_ICON.TX, value=False)
@@ -1273,6 +1436,7 @@ class SerialPacket:
                 self.radio.vfo_active_processing = vfo
             case _:
                 printd(f"Unknown icon display packet: {packet[0]}")
+                return
         match packet[1]:
             case 0x00:
                 self.radio.vfo_memory[vfo]['icons']['SIGNAL'] = 0x00
@@ -1290,8 +1454,17 @@ class SerialPacket:
                 enabled_icons += ["H"]
             for icon in enabled_icons:
                 self.radio.set_icon(vfo=vfo,icon=RADIO_RX_ICON[f"{icon}"],value=True)
+            if "TX" in enabled_icons:
+                self.radio.note_tx_icon(vfo, True)
+            elif "TX" in disabled_icons and not self.radio.mic_ptt:
+                # The radio follows a release with this full icon set, which
+                # covers a lost "TX icon off". It never sets the TX bit here,
+                # so while keyed a clear bit means nothing.
+                self.radio.note_tx_icon(vfo, False)
             for icon in disabled_icons:
                 if icon == "H" and "H" in enabled_icons:
+                    continue
+                if icon == "TX" and self.radio.mic_ptt:
                     continue
                 self.radio.set_icon(vfo=vfo,icon=RADIO_RX_ICON[f"{icon}"],value=False)
             printd(f"Enabled icons: {enabled_icons}")
@@ -1775,12 +1948,8 @@ def button_callback(sender, app_data, user_data):
         case "VM":
             radio.switch_vfo_op_mode(vfo=vfo)
         case "PTT":
-            if radio.mic_ptt == False:
-                radio.mic_ptt = True
-                radio.vfo_memory[radio.vfo_memory['vfo_active']]['ptt'] = 1
-            else:
-                radio.mic_ptt = False
-                radio.vfo_memory[radio.vfo_memory['vfo_active']]['ptt'] = 0
+            asyncio.run_coroutine_threadsafe(protocol.set_ptt(not radio.mic_ptt), loop)
+            return
         case "*":
             label = "STAR"
         case "#":
@@ -1812,6 +1981,77 @@ def vol_callback(sender, app_data, user_data):
     radio = protocol.radio
     
     radio.set_volume(vfo=vfo,vol=app_data)
+
+def find_saved_port(any_port=True):
+    """COM port matching the saved device description. With any_port, falls back
+    to the first port there is, which may be some other gadget entirely."""
+    name = load_config().get('device', '')
+    ports = serial.tools.list_ports.comports()
+    for p in ports:
+        if name and name in p.description:
+            return p.device
+    return ports[0].device if ports and any_port else None
+
+async def connect_serial_saved(protocol, any_port=True):
+    """Open the saved serial port and start the radio. Returns a status line."""
+    async with protocol._connect_lock:
+        if protocol.is_open():
+            return "serial already connected"
+        comport = find_saved_port(any_port)
+        if not comport:
+            return "serial no port found"
+        baudrate = int(load_config().get('baud_rate', 19200))
+        # Never replay what was queued for a link that died.
+        for q in (protocol.receive_queue, protocol.transmit_queue):
+            while not q.empty():
+                q.get_nowait()
+        protocol.buffer.clear()
+        protocol.reset_ready()
+        await serial_asyncio.create_serial_connection(
+            asyncio.get_running_loop(), lambda: protocol, comport, baudrate=baudrate
+        )
+        await protocol.ready.wait()
+        # DTR toggle wakes the radio's serial output
+        # (without this, data_received never fires on first connect)
+        protocol.transport.serial.dtr = False
+        await asyncio.sleep(0.1)
+        protocol.transport.serial.dtr = True
+        owed = protocol.radio.release_owed
+        if owed:
+            # The link died while keyed. Release before anything else, with the
+            # line on our side whatever the saved relay position is.
+            protocol.transport.serial.rts = True
+            protocol.radio.request_ptt(False)
+            pkt = protocol.radio.packet.create_tx_packet(
+                payload=protocol.radio.get_cmd_pkt(cmd=RADIO_TX_CMD.DEFAULT))
+            for _ in range(3):
+                protocol.transport.write(stamp_ptt(pkt, False))
+                await asyncio.sleep(0.1)
+        saved_rts = SerialProtocol._load_rts_state()
+        protocol.transport.serial.rts = saved_rts
+        protocol.set_rts(saved_rts)
+        await asyncio.sleep(0.5)
+        # Start read/write loops (critical -- without these, no data flows)
+        protocol._read_task = asyncio.create_task(read_loop(protocol))
+        protocol._write_task = asyncio.create_task(write_loop(protocol))
+        # STARTUP handshake tells radio to begin sending display data.
+        # STARTUP_2 response handler internally sends L/R_VOLUME_SQUELCH
+        # -- that's the normal handshake, not a storm.
+        protocol.radio.connect_process = True
+        protocol.radio.exe_cmd(cmd=RADIO_TX_CMD.STARTUP)
+        await asyncio.sleep(3)
+        if not protocol.is_open():
+            return "serial error: link lost during startup"
+        if owed and not protocol.radio.mic_ptt:
+            # Again, now that the radio is certainly listening.
+            print(f"PTT release after reconnect: {await protocol.set_ptt(False)}")
+        print(f"Serial connected ({comport} @ {baudrate})")
+        if protocol.radio.dpg_enabled:
+            dpg.configure_item("connect_button", label="Disconnect")
+            for tag in ("rts_button", "dtr_button", "rts_text", "rts_label",
+                        "fp_rts_button", "fp_rts_text", "fp_rts_label"):
+                dpg.configure_item(tag, show=True)
+        return "serial connected"
 
 async def connect_serial_async(protocol, comport, baudrate, auto_dismiss=False):
     global TCP
@@ -1890,6 +2130,10 @@ def port_selected_callback(sender, app_data, user_data):
     baudrate = dpg.get_value("baud_rate")
     
     if label == "Disconnect":
+        try:
+            asyncio.run_coroutine_threadsafe(protocol.release_before_close(), loop).result(2)
+        except Exception as e:
+            print(f"PTT release before disconnect failed: {e!r}")
         # Cancel read/write loops before closing transport
         if protocol._read_task and not protocol._read_task.done():
             protocol._read_task.cancel()
@@ -1953,16 +2197,13 @@ async def read_loop(protocol: SerialProtocol):
         while True:
             packet = await protocol.receive_queue.get()
 
-            if TCP.tcpserver_ready == True and TCP.tcpserver != None:
-                try:
-                    TCP.tcpserver.write(packet+b'\n')
-                    await TCP.tcpserver.drain()
-                except Exception as e:
-                    print(f"Read loop TCP write error: {e}")
-                packet_processor = SerialPacket(protocol=protocol).process_rx_packet(packet=packet)
-            else:
-                print(f"Read loop: no TCP (ready={TCP.tcpserver_ready}, server={TCP.tcpserver is not None}), pkt={packet[:6].hex()}")
-                packet_processor = SerialPacket(protocol=protocol).process_rx_packet(packet=packet)
+            TCP.broadcast(packet+b'\n')
+            try:
+                SerialPacket(protocol=protocol).process_rx_packet(packet=packet)
+            except Exception as e:
+                # One garbled packet (RF gets into this link) used to end this
+                # loop, and with it every later status update.
+                print(f"Bad radio packet {packet.hex()}: {e!r}")
     except asyncio.CancelledError:
         print("Read loop cancelled")
     except Exception as e:
@@ -1977,6 +2218,7 @@ async def write_loop(protocol: SerialProtocol):
             if TCP.tcpclient_ready == True and TCP.tcpclient != None:
                 try:
                     data = await asyncio.wait_for(protocol.transmit_queue.get(), timeout=.10)
+                    data = stamp_ptt(data, protocol.radio.mic_ptt)
                     printd(f"Send pkt tcp: {data}:{type(data)}")
                     TCP.tcpclient.write(data+b'\n')
                     await TCP.tcpclient.drain()
@@ -1990,6 +2232,7 @@ async def write_loop(protocol: SerialProtocol):
             else:
                 try:
                     data = await asyncio.wait_for(protocol.transmit_queue.get(), timeout=.10) #FIX FOR LINUX FREEZES ON TRANSMIT (Old: #data = await protocol.transmit_queue.get())
+                    data = stamp_ptt(data, protocol.radio.mic_ptt)
                     if protocol.transport and not protocol.transport.is_closing():
                         protocol.transport.write(data)
                     else:
@@ -2441,12 +2684,18 @@ async def main():
             global _headless_shutdown_event
             _headless_shutdown_event = asyncio.Event()
 
+            if SerialProtocol.was_keyed():
+                print("Last run stopped while keyed -- releasing the radio")
+                radio.release_owed = True
+                protocol.start_release_recovery()
+
             try:
                 await _headless_shutdown_event.wait()
             except (asyncio.CancelledError, KeyboardInterrupt):
                 pass
             finally:
                 if protocol.transport and not protocol.transport.is_closing():
+                    await protocol.release_before_close()
                     print("  Closing serial port...")
                     try:
                         protocol.transport.serial.dtr = False

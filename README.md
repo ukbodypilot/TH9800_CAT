@@ -40,6 +40,14 @@ There was no documentation on the remote radio head protocol so I had to reverse
  - Right click "TH9800_CAT.py" file and start with Python.
  - Open command line, CD to directory, and run "python.exe TH9800_CAT.py".
 
+## PTT over TCP
+- `!ptt on` / `!ptt off` keys or releases and waits for the radio's own TX icon, resending if it does not appear.
+  Reply: `CMD{ptt[on]} radio=True True`. `radio=` is what the radio reports (`unknown` if it never has); the last word is the outcome.
+- `!pttstate` reports without changing anything: `requested=False radio=False serial=True rts=True`
+- While keyed, every packet carries the PTT bit, so volume or button commands no longer drop TX, and RTS cannot be switched away.
+- The radio is released if the client that keyed it disconnects, on shutdown, and after a crash or a lost serial link (the port is reopened to do it).
+- Test: `venv/bin/python tests/test_ptt.py` (uses a fake radio on a pty, keys nothing)
+
 ## Setup
 ![Logic Analyzer](https://github.com/user-attachments/assets/d5947f75-5652-4114-9efd-5413d0a7ce16)
 
