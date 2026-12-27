@@ -632,7 +632,8 @@ class SerialRadio:
         """Is the radio transmitting, by its own report? None = can't tell."""
         if True in self.tx_icon.values():
             return True
-        return False if self.tx_reports else None
+        # After a reconnect nothing has been heard yet, so it is None again.
+        return False if self.tx_reports and False in self.tx_icon.values() else None
 
     def send_ptt(self):
         """Send the current PTT request (write_loop stamps the PTT byte)."""
@@ -887,6 +888,10 @@ class SerialProtocol(asyncio.Protocol):
         self.rx_damaged = 0     # times the serial stream had to be resynchronised
         self._connect_lock = asyncio.Lock()
         self._recover_task = None
+        self.opened_at = 0.0    # when the port was last opened
+        self.rx_at = 0.0        # when anything last arrived from the radio
+        self._reopens = 0       # ports reopened for silence since then
+        self._reopened_at = 0.0
 
     RTS_STATE_FILE = '/tmp/th9800_rts_state'
     PTT_STATE_FILE = '/tmp/th9800_ptt_state'
@@ -938,6 +943,7 @@ class SerialProtocol(asyncio.Protocol):
             tries, wait = 3, 0.4
         else:
             tries, wait = (2 if was_keyed else 1), 0.15
+        start = time.monotonic()
         for _ in range(tries):
             if radio.mic_ptt != state:
                 break       # superseded by another request
@@ -953,6 +959,8 @@ class SerialProtocol(asyncio.Protocol):
         if radio.mic_ptt != state:
             return f"superseded radio={ptt_word(radio.radio_view())} {radio.mic_ptt}"
         view = radio.radio_view()
+        if self._radio_silent(state, view, start):
+            return await self._reopen_silent_port(state)
         if view is not None and view != state:
             print(f"PTT {'on' if state else 'off'}: radio still reports TX={view}")
         if not state:
@@ -960,6 +968,43 @@ class SerialProtocol(asyncio.Protocol):
             if view is True:
                 self.start_release_recovery()
         return f"radio={ptt_word(view)} {state if view is None else view}"
+
+    def _radio_silent(self, state, view, start):
+        """Did a radio that does report its TX icon say nothing at all?
+
+        The kernel's USB serial driver stops reading for good after two bus
+        errors (RF in the cable does it) while writing still works. The port
+        looks fine, and the last TX icon we heard stays up for ever.
+        """
+        if not self.radio.tx_reports:
+            return False
+        if view is None:            # nothing heard since the port was opened
+            return self.rx_at < self.opened_at
+        return view != state and self.rx_at < start
+
+    async def _reopen_silent_port(self, state):
+        """Release blind, then reopen the port: that restarts the reading.
+
+        The reply has no True/False on purpose: we do not know, and a client
+        must take it as "not done".
+        """
+        radio = self.radio
+        radio.request_ptt(False)
+        radio.set_release_owed(True)
+        what = f"PTT {'on' if state else 'off'}: no reply from the radio"
+        now = time.monotonic()
+        if self.is_open():
+            self.transport.write(stamp_ptt(radio.packet.create_tx_packet(
+                payload=radio.get_cmd_pkt(cmd=RADIO_TX_CMD.DEFAULT)), False))
+            await asyncio.sleep(0.1)
+        # A radio that is switched off is silent too: don't cycle the port madly.
+        if self.is_open() and (self._reopens < 5 or now - self._reopened_at > 60):
+            self._reopens += 1
+            self._reopened_at = now
+            print(f"{what} -- reopening the serial port (#{self._reopens})")
+            self.transport.close()
+        self.start_release_recovery()
+        return "no reply from the radio, reopening the port"
 
     async def release_before_close(self):
         """Unkey before the port goes away; afterwards nothing can."""
@@ -1068,6 +1113,7 @@ class SerialProtocol(asyncio.Protocol):
 
     def connection_made(self, transport):
         self.transport = transport
+        self.opened_at = time.monotonic()
         printd("Connection opened")
         self.ready.set()
 
@@ -1078,6 +1124,8 @@ class SerialProtocol(asyncio.Protocol):
         return cs
 
     def data_received(self, data):
+        self.rx_at = time.monotonic()
+        self._reopens = 0
         self.buffer.extend(data)
         while True:
             start = self.buffer.find(b'\xAA\xFD')
@@ -2059,6 +2107,8 @@ async def connect_serial_saved(protocol, any_port=True):
         if owed and not protocol.radio.mic_ptt:
             # Again, now that the radio is certainly listening.
             print(f"PTT release after reconnect: {await protocol.set_ptt(False)}")
+            if not protocol.is_open():
+                return "serial error: no reply from the radio"
         print(f"Serial connected ({comport} @ {baudrate})")
         if protocol.radio.dpg_enabled:
             dpg.configure_item("connect_button", label="Disconnect")

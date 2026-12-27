@@ -18,6 +18,8 @@ FAIL = []
 PTT_ON = bytes.fromhex('AAFD0C8400FFFFFF81FFFF82FFFF0074')   # from Research/TH9800_Packets.xlsx
 TX_ICON = {True: bytes.fromhex('AAFD02150116'), False: bytes.fromhex('AAFD02150017')}
 
+CHATTER = bytes.fromhex('AAFD021D001F')      # signal strength 0: harmless traffic
+
 
 def check(name, ok, detail=''):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f" -- {detail}" if detail and not ok else ''))
@@ -34,6 +36,7 @@ class FakeRadio:
         self.got = []
         self.deaf = 0          # ignore this many head packets
         self.silent = False    # never report the icon
+        self.mute = False      # hears us, but nothing it says arrives
 
     def open(self):
         self.fd, slave = pty.openpty()
@@ -49,7 +52,8 @@ class FakeRadio:
         os.close(self.slave)
 
     def send(self, data):
-        os.write(self.fd, data)
+        if not self.mute:
+            os.write(self.fd, data)
 
     def read(self):
         self.buf += os.read(self.fd, 4096)
@@ -60,12 +64,15 @@ class FakeRadio:
             if n == 16:
                 if self.deaf:
                     self.deaf -= 1
+                    self.send(CHATTER)      # alive, it just missed that one
                     continue
                 tx = pkt[4] == 0
                 if tx != self.tx:
                     self.tx = tx
                     if not self.silent:
                         self.send(TX_ICON[tx])
+            else:
+                self.send(CHATTER)      # the real one answers these too
 
 
 class Client:
@@ -235,6 +242,46 @@ async def main():
         await asyncio.sleep(0.005)
     check("clean data one byte at a time is not damage",
           await until(lambda: radio.tx_icon[app.RADIO_VFO.LEFT] is False, 1) and proto.rx_damaged == n)
+
+    print("8c. replies stop while writing still works (USB read errors), port reopened")
+    lose = [0]          # how many more times a freshly opened port stays mute
+    def find(any_port=True):
+        fake.mute = lose[0] > 0
+        lose[0] -= 1
+        return fake.port
+    app.find_saved_port, normal = find, app.find_saved_port
+    r = await c.cmd('!ptt on')
+    check("keyed", r.endswith('radio=True True'), r)
+    opened, fake.mute, lose[0] = getattr(proto, 'opened_at', 0), True, 1
+    r = await c.cmd('!ptt off')
+    check("release: says no reply, not True or False", 'no reply from the radio' in r
+          and r.split()[-1].lower() not in ('true', 'false'), r)
+    check("the radio did get the release", not fake.tx)
+    check("not taken as released yet", radio.release_owed)
+    check("port reopened until the radio answers, then released",
+          await until(lambda: not radio.release_owed, 25) and not fake.mute
+          and getattr(proto, 'opened_at', 0) > opened and lose[0] == -1, lose)
+    await until(lambda: proto._recover_task.done())
+    r = await c.cmd('!ptt on')
+    check("keys normally afterwards", r.endswith('radio=True True'), r)
+    await c.cmd('!ptt off')
+    fake.mute, lose[0] = True, 0
+    r = await c.cmd('!ptt on')
+    check("a key without any reply is refused and released",
+          'no reply' in r and not fake.tx and not radio.mic_ptt, r)
+    check("and the link comes back", await until(lambda: not radio.release_owed, 15))
+    await until(lambda: proto._recover_task.done())
+    await c.cmd('!ptt on')
+    opened, fake.mute = getattr(proto, 'opened_at', 0), True
+    proto._reopens, proto._reopened_at = 5, app.time.monotonic()
+    await c.cmd('!ptt off')
+    await asyncio.sleep(3)
+    check("a radio that stays silent (switched off) is not reopened madly",
+          proto.is_open() and getattr(proto, 'opened_at', 0) == opened and radio.release_owed)
+    fake.mute = False
+    fake.send(TX_ICON[False])
+    check("released once it is heard again", await until(lambda: not radio.release_owed, 15))
+    app.find_saved_port = normal
 
     print("9. a radio that never reports TX still works, marked unknown")
     radio.tx_reports, fake.silent = False, True
