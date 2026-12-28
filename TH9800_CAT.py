@@ -215,6 +215,7 @@ class TCP:
                     # !serial disconnect / !serial connect — cycle the serial port
                     action = (data or '').strip().lower()
                     if action == 'disconnect':
+                        protocol.link_wanted = False
                         if protocol.transport and not protocol.transport.is_closing():
                             await protocol.release_before_close()
                             if protocol._read_task and not protocol._read_task.done():
@@ -874,6 +875,11 @@ class SerialRadio:
         
         self.protocol.send_packet(cmd_pkt)
 
+# "ftdi_sio ttyUSB1: usb_serial_generic_read_bulk_callback - urb stopped: -32"
+READ_ERROR_RE = re.compile(r'(tty\w+): usb_serial_generic_read_bulk_callback - urb stopped')
+READ_ERROR_WATCH = ('journalctl', '-k', '-f', '-n', '0', '-o', 'cat')
+
+
 class SerialProtocol(asyncio.Protocol):
     def __init__(self, radio: SerialRadio):
         self.transport = None
@@ -892,6 +898,9 @@ class SerialProtocol(asyncio.Protocol):
         self.rx_at = 0.0        # when anything last arrived from the radio
         self._reopens = 0       # ports reopened for silence since then
         self._reopened_at = 0.0
+        self.link_wanted = False    # connected on purpose, not disconnected since
+        self._relink_task = None
+        self._read_errors = 0       # USB read errors since the port was opened
 
     RTS_STATE_FILE = '/tmp/th9800_rts_state'
     PTT_STATE_FILE = '/tmp/th9800_ptt_state'
@@ -1017,6 +1026,77 @@ class SerialProtocol(asyncio.Protocol):
         if self._recover_task is None or self._recover_task.done():
             self._recover_task = asyncio.ensure_future(self._recover_release())
 
+    def start_relink(self):
+        """Bring back a link nobody asked to end: the cable was unplugged, or
+        the port was closed because it had gone deaf."""
+        if self._relink_task is None or self._relink_task.done():
+            self._relink_task = asyncio.ensure_future(self._relink())
+
+    async def _relink(self):
+        n = 0
+        while self.link_wanted and not self.is_open():
+            await asyncio.sleep(1 if n < 10 else 5)
+            # An owed release reconnects by itself, and first.
+            if self.link_wanted and not self.is_open() and not self.radio.release_owed:
+                try:
+                    # Only the port we know: the fallback could be another gadget.
+                    r = await connect_serial_saved(self, any_port=False)
+                except Exception as e:
+                    r = f"serial error: {e}"
+                if n % 60 == 0 or self.is_open():
+                    print(f"Serial link lost, reconnecting: {r}")
+            n += 1
+
+    def note_read_error(self, tty):
+        """The kernel gave up one of its two read buffers on *tty*. After the
+        second it never reads the port again, while writing still works: the
+        display freezes and nothing says so. Reopening starts both again."""
+        if not self.is_open():
+            return
+        if os.path.basename(os.path.realpath(str(self.transport.serial.port))) != tty:
+            return
+        self._read_errors += 1
+        print(f"Serial: USB read error on {tty} (#{self._read_errors} since it was opened)")
+        self._reopen_if_deaf()
+
+    def _reopen_if_deaf(self):
+        """Not while keyed or releasing: set_ptt and its recovery own the port
+        then. watch_read_errors asks again every 2 s."""
+        if (self._read_errors >= 2 and self.is_open()
+                and not self.radio.mic_ptt and not self.radio.release_owed):
+            print("Serial: the port has gone deaf -- reopening it")
+            self.link_wanted = True
+            self.transport.close()
+
+    async def watch_read_errors(self, cmd=READ_ERROR_WATCH):
+        """Follow the kernel log for this driver's read errors (Linux only)."""
+        while True:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                while True:
+                    try:
+                        line = await asyncio.wait_for(proc.stdout.readline(), 2)
+                    except asyncio.TimeoutError:
+                        self._reopen_if_deaf()
+                        continue
+                    if not line:
+                        break
+                    m = READ_ERROR_RE.search(line.decode(errors='replace'))
+                    if m:
+                        self.note_read_error(m.group(1))
+            except FileNotFoundError:
+                return          # no journalctl: not Linux with systemd
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"Serial: cannot watch the kernel log: {e!r}")
+            finally:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+            await asyncio.sleep(30)
+
     async def _recover_release(self):
         radio, n = self.radio, 0
         while radio.release_owed:
@@ -1114,6 +1194,7 @@ class SerialProtocol(asyncio.Protocol):
     def connection_made(self, transport):
         self.transport = transport
         self.opened_at = time.monotonic()
+        self._read_errors = 0
         printd("Connection opened")
         self.ready.set()
 
@@ -1186,6 +1267,8 @@ class SerialProtocol(asyncio.Protocol):
         if self.radio.release_owed:
             print("Serial link lost while KEYED")
             self.start_release_recovery()
+        if self.link_wanted:
+            self.start_relink()
         # Cancel read/write loop tasks if they exist
         if hasattr(self, '_read_task') and self._read_task and not self._read_task.done():
             self._read_task.cancel()
@@ -2110,6 +2193,7 @@ async def connect_serial_saved(protocol, any_port=True):
             if not protocol.is_open():
                 return "serial error: no reply from the radio"
         print(f"Serial connected ({comport} @ {baudrate})")
+        protocol.link_wanted = True
         if protocol.radio.dpg_enabled:
             dpg.configure_item("connect_button", label="Disconnect")
             for tag in ("rts_button", "dtr_button", "rts_text", "rts_label",
@@ -2195,6 +2279,7 @@ def port_selected_callback(sender, app_data, user_data):
     
     if label == "Disconnect":
         try:
+            protocol.link_wanted = False
             asyncio.run_coroutine_threadsafe(protocol.release_before_close(), loop).result(2)
         except Exception as e:
             print(f"PTT release before disconnect failed: {e!r}")
@@ -2747,6 +2832,7 @@ async def main():
             # wakes us via loop.call_soon_threadsafe(_shutdown_event.set).
             global _headless_shutdown_event
             _headless_shutdown_event = asyncio.Event()
+            watch_task = asyncio.create_task(protocol.watch_read_errors())
 
             if SerialProtocol.was_keyed():
                 print("Last run stopped while keyed -- releasing the radio")
@@ -2758,6 +2844,8 @@ async def main():
             except (asyncio.CancelledError, KeyboardInterrupt):
                 pass
             finally:
+                protocol.link_wanted = False
+                watch_task.cancel()
                 if protocol.transport and not protocol.transport.is_closing():
                     await protocol.release_before_close()
                     print("  Closing serial port...")

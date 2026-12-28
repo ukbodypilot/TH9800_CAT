@@ -283,6 +283,61 @@ async def main():
     check("released once it is heard again", await until(lambda: not radio.release_owed, 15))
     app.find_saved_port = normal
 
+    print("8d. two USB read errors with nothing keyed yet: reopened without waiting for a key")
+    await until(lambda: proto._recover_task.done())
+    tty = os.path.basename(fake.port)
+    reports, radio.tx_reports = radio.tx_reports, False     # as after a restart
+    log = tmp + '/kernel'
+    open(log, 'w').close()
+    def kernel(name, what='urb stopped: -32'):
+        with open(log, 'a') as f:
+            f.write(f'ftdi_sio {name}: usb_serial_generic_read_bulk_callback - {what}\n')
+    # The real driver's names have no slash, a test port is /dev/pts/N.
+    app.READ_ERROR_RE = __import__('re').compile(r'ftdi_sio (\w+): usb_serial_generic_read_bulk_callback - urb stopped')
+    watch = asyncio.create_task(proto.watch_read_errors(('tail', '-n', '0', '-F', log)))
+    await asyncio.sleep(0.5)
+    opened = proto.opened_at
+    kernel('ttyOTHER'); kernel('ttyOTHER'); kernel(tty)
+    await asyncio.sleep(0.5)
+    check("another port's errors and a first one: left alone", proto.opened_at == opened and proto.is_open()
+          and proto._read_errors == 1, proto._read_errors)
+    fake.mute = True
+    kernel(tty)
+    await until(lambda: not proto.is_open(), 3)
+    fake.mute = False
+    check("the second: reopened by itself", await until(
+        lambda: proto.is_open() and proto.opened_at > opened and proto.rx_at > proto.opened_at, 12))
+    check("and counts from zero", proto._read_errors == 0)
+    await until(lambda: proto._relink_task.done(), 12)
+    r = await c.cmd('!ptt on')
+    opened = proto.opened_at
+    kernel(tty); kernel(tty)
+    await asyncio.sleep(2.5)
+    check("while keyed the port is left open", r.endswith('True') and proto.is_open() and proto.opened_at == opened and fake.tx, r)
+    await c.cmd('!ptt off')
+    check("reopened after the release", not fake.tx and await until(
+        lambda: proto.is_open() and proto.opened_at > opened, 12))
+    await until(lambda: proto._relink_task.done(), 12)
+    watch.cancel()
+
+    print("8e. unplugged while idle, plugged in later")
+    present[0] = False
+    fake.unplug()
+    check("link lost", await until(lambda: not proto.is_open()))
+    await asyncio.sleep(1.5)
+    fake.open()
+    present[0] = True
+    check("reconnected by itself", await until(proto.is_open, 12))
+    await until(lambda: proto._relink_task.done(), 12)
+    r = await c.cmd('!ptt on')
+    check("keys normally", r.endswith('True') and fake.tx, r)
+    await c.cmd('!ptt off')
+    check("a disconnect on request", (await c.cmd('!serial disconnect')).endswith('serial disconnected'))
+    await asyncio.sleep(2.5)
+    check("stays disconnected", not proto.is_open())
+    check("connects again on request", (await c.cmd('!serial connect')).endswith('serial connected'))
+    radio.tx_reports = reports
+
     print("9. a radio that never reports TX still works, marked unknown")
     radio.tx_reports, fake.silent = False, True
     radio.tx_icon = dict.fromkeys(radio.tx_icon)
